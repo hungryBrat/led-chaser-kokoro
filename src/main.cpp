@@ -1,14 +1,14 @@
 #include <Arduino.h>
 
 // ---------- pins ----------
-#define SPEED_PIN 3  // reserved for future tempo control (currently unused)
-#define STATE_PIN 2  // button, INT0, RISING
+#define STATE_PIN 2   // button, INT0, RISING — cycles patterns
+#define POT_PIN   A0  // potentiometer wiper — drives playback speed
 
 // ---------- state machine ----------
 const uint8_t  TOTAL_STATES   = 5;
 const unsigned long DEBOUNCE_MS = 200;
 volatile uint8_t state = 1;  // uint8_t reads are atomic on AVR
-volatile unsigned long lastInterruptTime = 0;
+volatile unsigned long lastStateInterruptTime = 0;
 
 // ---------- ShiftPWM config (must precede the include) ----------
 const int  ShiftPWM_latchPin      = 8;
@@ -23,10 +23,11 @@ const uint8_t  NUM_LEDS       = NUM_REGISTERS * 8;   // 24
 const uint8_t  CENTER_LED     = NUM_LEDS / 2;        // 12 — ring center for fill sweep
 const uint16_t SWEEP_DT_MS    = 100;
 
-uint8_t brightness = MAX_BRIGHTNESS;
+uint8_t speedFactor = 128;  // 128 = nominal; delayOrAbort scales ms by speedFactor/128
 
 // ---------- forward decls ----------
 void stateISR();
+void samplePot();
 bool delayOrAbort(uint16_t ms, uint8_t initialState);
 void writePattern(uint32_t pattern);
 uint32_t expandFromCenter(uint8_t center, uint8_t radius);
@@ -37,7 +38,6 @@ void goingCircles();
 
 void setup() {
   Serial.begin(9600);
-  pinMode(SPEED_PIN, INPUT);
   pinMode(STATE_PIN, INPUT);
 
   ShiftPWM.SetAmountOfRegisters(NUM_REGISTERS);
@@ -61,22 +61,31 @@ void loop() {
   }
 }
 
-// ---------- ISR ----------
+// ---------- ISRs ----------
 void stateISR() {
   unsigned long now = millis();
-  if (now - lastInterruptTime > DEBOUNCE_MS) {
+  if (now - lastStateInterruptTime > DEBOUNCE_MS) {
     state = (state % TOTAL_STATES) + 1;
-    lastInterruptTime = now;
+    lastStateInterruptTime = now;
   }
+}
+
+// CW (raw↑) → faster (delay↓).
+void samplePot() {
+  speedFactor = (uint8_t)map(analogRead(POT_PIN), 0, 1023, 255, 32);
 }
 
 // ---------- helpers ----------
 
-// Blocks for milliseconds 'ms', but returns true early if `state` differs from the snapshot.
-// Lets long pattern sequences abort mid-stride when the user cycles state.
+// Blocks for `ms` scaled by speedFactor (128 = nominal). Aborts early when the
+// state ISR cycles patterns. Re-samples the pot and re-scales every iteration so
+// a knob turn shortens or lengthens the remaining wait mid-delay.
 bool delayOrAbort(uint16_t ms, uint8_t initialState) {
   unsigned long start = millis();
-  while ((unsigned long)(millis() - start) < ms) {
+  uint32_t scaledMs = ((uint32_t)ms * speedFactor) >> 7;
+  while ((unsigned long)(millis() - start) < scaledMs) {
+    samplePot();
+    scaledMs = ((uint32_t)ms * speedFactor) >> 7;
     if (state != initialState) return true;
   }
   return false;
@@ -85,7 +94,7 @@ bool delayOrAbort(uint16_t ms, uint8_t initialState) {
 // Writes a 24-bit logical pattern: bit N → physical LED N (output N).
 void writePattern(uint32_t pattern) {
   for (uint8_t i = 0; i < NUM_LEDS; i++) {
-    ShiftPWM.SetOne(i, (pattern & (1UL << i)) ? brightness : 0);
+    ShiftPWM.SetOne(i, (pattern & (1UL << i)) ? MAX_BRIGHTNESS : 0);
   }
 }
 
