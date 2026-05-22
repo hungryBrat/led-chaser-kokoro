@@ -4,9 +4,6 @@
 .vscode/launch.json
 .vscode/ipch
 
-# --- Claude Code / agent ephemera -------------------------------------------
-# Project documentation lives in README.md (tracked).
-# CLAUDE.md is the same content scoped for Claude — kept local, not committed.
 CLAUDE.md
 .claude/
 .tmp/
