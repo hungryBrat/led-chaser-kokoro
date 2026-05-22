@@ -1,827 +1,160 @@
 #include <Arduino.h>
 
-// variablees
-#define SPEED_PIN 3
-#define STATE_PIN 2
+// ---------- pins ----------
+#define SPEED_PIN 3  // reserved for future tempo control (currently unused)
+#define STATE_PIN 2  // button, INT0, RISING
 
-// Interrupt Variables
+// ---------- state machine ----------
+const uint8_t  TOTAL_STATES   = 5;
+const unsigned long DEBOUNCE_MS = 200;
+volatile uint8_t state = 1;  // uint8_t reads are atomic on AVR
 volatile unsigned long lastInterruptTime = 0;
-const unsigned long debounceDelay = 200;
 
-//state variables
-unsigned int state = 1;
-const unsigned int totalStates = 5;
-
-// data variables
-byte D1 = 0x00;
-byte D2 = 0x00;
-byte D3 = 0x00;
-int dt = 100;
-
-// ShiftPWM variables
-const int ShiftPWM_latchPin = 8;
+// ---------- ShiftPWM config (must precede the include) ----------
+const int  ShiftPWM_latchPin      = 8;
 const bool ShiftPWM_invertOutputs = false;
-const bool ShiftPWM_balanceLoad = false;
+const bool ShiftPWM_balanceLoad   = false;
 #include <ShiftPWM.h>
 
-unsigned char maxBrightness = 255;
-unsigned char pwmFrequency = 100;
-unsigned int numRegisters = 3;
-unsigned int numOutputs = numRegisters * 8;
+const uint8_t  MAX_BRIGHTNESS = 255;
+const uint8_t  PWM_FREQUENCY  = 100;
+const uint8_t  NUM_REGISTERS  = 3;
+const uint8_t  NUM_LEDS       = NUM_REGISTERS * 8;   // 24
+const uint8_t  CENTER_LED     = NUM_LEDS / 2;        // 12 — ring center for fill sweep
+const uint16_t SWEEP_DT_MS    = 100;
 
-unsigned int brightness = 255;
+uint8_t brightness = MAX_BRIGHTNESS;
 
-const int NUM_LEDS = 24;
-const int TAIL_LENGTH = 10;  // Length of the comet tail
-int cometPosition = 0;
-int cometSpeed = 30;  // Delay between moves (lower = faster)
-
-// put function declarations here:
+// ---------- forward decls ----------
 void stateISR();
-void setShiftPattern(byte, byte, byte);
+bool delayOrAbort(uint16_t ms, uint8_t initialState);
+void writePattern(uint32_t pattern);
+uint32_t expandFromCenter(uint8_t center, uint8_t radius);
+void fillSweep(uint8_t center);
 void cometEffect();
-void fillUp();
-void fillDown();
 void meWhenISeeU();
 void goingCircles();
-void fillUpDown();
 
 void setup() {
-  // put your setup code here, to run once:
   Serial.begin(9600);
-
   pinMode(SPEED_PIN, INPUT);
   pinMode(STATE_PIN, INPUT);
 
-  ShiftPWM.SetAmountOfRegisters(numRegisters);
+  ShiftPWM.SetAmountOfRegisters(NUM_REGISTERS);
   ShiftPWM.SetPinGrouping(1);
-  ShiftPWM.Start(pwmFrequency, maxBrightness);
+  ShiftPWM.Start(PWM_FREQUENCY, MAX_BRIGHTNESS);
 
   attachInterrupt(digitalPinToInterrupt(STATE_PIN), stateISR, RISING);
 }
 
 void loop() {
-  // put your main code here, to run repeatedly:
+  // Case-number ↔ pattern mapping is intentionally non-sequential
   switch (state) {
-    case 1:
-      fillUp();
-
-      break;
-    case 2:
-      fillDown();
-      break;
-    // case 3:
-    //   fillUp();
-    //   fillDown();
-    //   break;
-    case 3:
-      goingCircles();
-      break;
-    case 5:
-      meWhenISeeU();
-      break;
-    case 4:
-      cometEffect();
-      break;
+    case 1: fillSweep(CENTER_LED); break;  // expand/contract from ring center
+    case 2: fillSweep(0);          break;  // expand/contract from ring edge (wraps)
+    case 3: goingCircles();        break;
+    case 4: cometEffect();         break;
+    case 5: meWhenISeeU();         break;
     default:
-      Serial.println("Something went wrong");
+      Serial.println(F("Bad state"));
       state = 1;
   }
 }
 
-// put function definitions here:
+// ---------- ISR ----------
 void stateISR() {
-  unsigned long currentTime = millis();
-
-  // Simple software debounce
-  if (currentTime - lastInterruptTime > debounceDelay) {
-    state += 1;
-    if (state > totalStates) {
-      state = 1;
-    }
-    lastInterruptTime = currentTime;
+  unsigned long now = millis();
+  if (now - lastInterruptTime > DEBOUNCE_MS) {
+    state = (state % TOTAL_STATES) + 1;
+    lastInterruptTime = now;
   }
-  Serial.print("State Changed to: ");
-  Serial.println(state);
 }
 
-void setShiftPattern(byte D1, byte D2, byte D3) {
-  // Set all 24 outputs based on the three bytes
-  // reversing the bits because of physical layout and data calculated
-  D1 = ((D1 & 0x01) << 7) | ((D1 & 0x02) << 5) | ((D1 & 0x04) << 3) | ((D1 & 0x08) << 1) | ((D1 & 0x10) >> 1) | ((D1 & 0x20) >> 3) | ((D1 & 0x40) >> 5) | ((D1 & 0x80) >> 7);
-  D2 = ((D2 & 0x01) << 7) | ((D2 & 0x02) << 5) | ((D2 & 0x04) << 3) | ((D2 & 0x08) << 1) | ((D2 & 0x10) >> 1) | ((D2 & 0x20) >> 3) | ((D2 & 0x40) >> 5) | ((D2 & 0x80) >> 7);
-  D3 = ((D3 & 0x01) << 7) | ((D3 & 0x02) << 5) | ((D3 & 0x04) << 3) | ((D3 & 0x08) << 1) | ((D3 & 0x10) >> 1) | ((D3 & 0x20) >> 3) | ((D3 & 0x40) >> 5) | ((D3 & 0x80) >> 7);
-  for (int i = 0; i < 8; i++) {
-    ShiftPWM.SetOne(i, (D1 & (1 << i)) ? brightness : 0);       // First register
-    ShiftPWM.SetOne(i + 8, (D2 & (1 << i)) ? brightness : 0);   // Second register
-    ShiftPWM.SetOne(i + 16, (D3 & (1 << i)) ? brightness : 0);  // Third register
+// ---------- helpers ----------
+
+// Blocks for milliseconds 'ms', but returns true early if `state` differs from the snapshot.
+// Lets long pattern sequences abort mid-stride when the user cycles state.
+bool delayOrAbort(uint16_t ms, uint8_t initialState) {
+  unsigned long start = millis();
+  while ((unsigned long)(millis() - start) < ms) {
+    if (state != initialState) return true;
+  }
+  return false;
+}
+
+// Writes a 24-bit logical pattern: bit N → physical LED N (output N).
+void writePattern(uint32_t pattern) {
+  for (uint8_t i = 0; i < NUM_LEDS; i++) {
+    ShiftPWM.SetOne(i, (pattern & (1UL << i)) ? brightness : 0);
+  }
+}
+
+// Builds a mask of `2*radius + 1` LEDs centered on `center`, wrapping the ring.
+uint32_t expandFromCenter(uint8_t center, uint8_t radius) {
+  uint32_t mask = 0;
+  for (int16_t d = -(int16_t)radius; d <= (int16_t)radius; d++) {
+    uint8_t led = ((int16_t)center + d + NUM_LEDS) % NUM_LEDS;
+    mask |= (1UL << led);
+  }
+  return mask;
+}
+
+// ---------- patterns ----------
+
+// Symmetric radial sweep: light expands from `center` to fill the ring,
+// then the lit region contracts back from `center`.
+void fillSweep(uint8_t center) {
+  uint8_t snap = state;
+  for (uint8_t r = 0; r <= NUM_LEDS / 2; r++) {
+    writePattern(expandFromCenter(center, r));
+    if (delayOrAbort(SWEEP_DT_MS, snap)) return;
+  }
+  for (uint8_t r = 0; r <= NUM_LEDS / 2; r++) {
+    writePattern(~expandFromCenter(center, r) & 0x00FFFFFFUL);
+    if (delayOrAbort(SWEEP_DT_MS, snap)) return;
   }
 }
 
 void cometEffect() {
-  // Clear all LEDs first
+  static uint8_t   pos          = 0;
+  const  uint8_t   TAIL_LENGTH  = 15;
+  const  uint16_t  COMET_DT_MS  = 30;
+
   ShiftPWM.SetAll(0);
-
-  // Calculate brightness for each LED in the tail
-  for (int i = 0; i < TAIL_LENGTH; i++) {
-    // Calculate which LED position in the circle (with wraparound)
-    int ledIndex = (cometPosition - i + NUM_LEDS) % NUM_LEDS;
-
-    // Calculate brightness: head is brightest, tail fades
-    // Using exponential fade for more realistic comet tail
-    unsigned char brightness = maxBrightness * pow(0.5, i);
-
-    ShiftPWM.SetOne(ledIndex, brightness);
+  for (uint8_t i = 0; i < TAIL_LENGTH; i++) {
+    uint8_t led = (pos + NUM_LEDS - i) % NUM_LEDS;
+    ShiftPWM.SetOne(led, MAX_BRIGHTNESS >> i);  // halving fade — was pow(0.5, i)
   }
-
-  // Move the comet position forward
-  cometPosition = (cometPosition + 1) % NUM_LEDS;
-
-  delay(cometSpeed);
+  pos = (pos + 1) % NUM_LEDS;
+  delayOrAbort(COMET_DT_MS, state);
 }
 
-void fillUp() {
-
-  D1 = 0x00;
-  D2 = 0x08;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x1C;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x3E;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x7F;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0xFF;
-  D3 = 0x80;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x01;
-  D2 = 0xFF;
-  D3 = 0xC0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x03;
-  D2 = 0xFF;
-  D3 = 0xE0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x07;
-  D2 = 0xFF;
-  D3 = 0xF0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x0F;
-  D2 = 0xFF;
-  D3 = 0xF8;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x1F;
-  D2 = 0xFF;
-  D3 = 0xFC;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x3F;
-  D2 = 0xFF;
-  D3 = 0xFE;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x7F;
-  D2 = 0xFF;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xFF;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  //looping pattern back
-
-  D1 = 0xFF;
-  D2 = 0xF7;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xE3;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xC1;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0x80;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0x00;
-  D3 = 0x7F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFE;
-  D2 = 0x00;
-  D3 = 0x3F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFC;
-  D2 = 0x00;
-  D3 = 0x1F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xF8;
-  D2 = 0x00;
-  D3 = 0x0F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xF0;
-  D2 = 0x00;
-  D3 = 0x07;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xE0;
-  D2 = 0x00;
-  D3 = 0x03;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xC0;
-  D2 = 0x00;
-  D3 = 0x01;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x80;
-  D2 = 0x00;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x00;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-}
-
-void fillDown() {
-
-  D1 = 0x00;
-  D2 = 0x00;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x80;
-  D2 = 0x00;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xC0;
-  D2 = 0x00;
-  D3 = 0x01;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xE0;
-  D2 = 0x00;
-  D3 = 0x03;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xF0;
-  D2 = 0x00;
-  D3 = 0x07;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xF8;
-  D2 = 0x00;
-  D3 = 0x0F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFC;
-  D2 = 0x00;
-  D3 = 0x1F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFE;
-  D2 = 0x00;
-  D3 = 0x3F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0x00;
-  D3 = 0x7F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0x80;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xC1;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xE3;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xF7;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xFF;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  //looping pattern back
-
-
-  D1 = 0x7F;
-  D2 = 0xFF;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x3F;
-  D2 = 0xFF;
-  D3 = 0xFE;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x1F;
-  D2 = 0xFF;
-  D3 = 0xFC;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x0F;
-  D2 = 0xFF;
-  D3 = 0xF8;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x07;
-  D2 = 0xFF;
-  D3 = 0xF0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x03;
-  D2 = 0xFF;
-  D3 = 0xE0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x01;
-  D2 = 0xFF;
-  D3 = 0xC0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0xFF;
-  D3 = 0x80;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x7F;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x3E;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x1C;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x08;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-}
-
+// Asymmetric breathing: ramp 25→75, hold, ramp 75→255, ramp 255→25, hold.
 void meWhenISeeU() {
-
-  unsigned char brightness;
-  for (unsigned char i = 25; i <= 75; i += 5) {
-    brightness = i;
-    ShiftPWM.SetAll(brightness);
-    delay(20);
+  uint8_t snap = state;
+  for (uint8_t b = 25; b <= 75; b += 5) {
+    ShiftPWM.SetAll(b);
+    if (delayOrAbort(20, snap)) return;
   }
-  delay(200);
-  for (int i = 75; i <= 255; i += 5) {
-    brightness = (unsigned char)i;
-    ShiftPWM.SetAll(brightness);
-    delay(15);
+  if (delayOrAbort(200, snap)) return;
+  for (uint16_t b = 75; b <= 255; b += 5) {
+    ShiftPWM.SetAll((uint8_t)b);
+    if (delayOrAbort(15, snap)) return;
   }
-  for (int i = 255; i >= 25; i -= 5) {
-    brightness = (unsigned char)i;
-    ShiftPWM.SetAll(brightness);
-
-    delay(20);
+  for (int16_t b = 255; b >= 25; b -= 5) {
+    ShiftPWM.SetAll((uint8_t)b);
+    if (delayOrAbort(20, snap)) return;
   }
-  delay(175);
+  delayOrAbort(75, snap);
 }
 
+// Three-phase rotation: every 3rd LED lit, offset advances each call.
 void goingCircles() {
-  D1 = 0x92;
-  D2 = 0x49;
-  D3 = 0x24;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x49;
-  D2 = 0x24;
-  D3 = 0x92;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x24;
-  D2 = 0x92;
-  D3 = 0x49;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-}
-
-void fillUpDown() {
-  D1 = 0x00;
-  D2 = 0x08;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x1C;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x3E;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x7F;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0xFF;
-  D3 = 0x80;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x01;
-  D2 = 0xFF;
-  D3 = 0xC0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x03;
-  D2 = 0xFF;
-  D3 = 0xE0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x07;
-  D2 = 0xFF;
-  D3 = 0xF0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x0F;
-  D2 = 0xFF;
-  D3 = 0xF8;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x1F;
-  D2 = 0xFF;
-  D3 = 0xFC;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x3F;
-  D2 = 0xFF;
-  D3 = 0xFE;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x7F;
-  D2 = 0xFF;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xFF;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  //looping pattern back
-
-  D1 = 0xFF;
-  D2 = 0xF7;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xE3;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xC1;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0x80;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0x00;
-  D3 = 0x7F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFE;
-  D2 = 0x00;
-  D3 = 0x3F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFC;
-  D2 = 0x00;
-  D3 = 0x1F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xF8;
-  D2 = 0x00;
-  D3 = 0x0F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xF0;
-  D2 = 0x00;
-  D3 = 0x07;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xE0;
-  D2 = 0x00;
-  D3 = 0x03;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xC0;
-  D2 = 0x00;
-  D3 = 0x01;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x80;
-  D2 = 0x00;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x00;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x80;
-  D2 = 0x00;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xC0;
-  D2 = 0x00;
-  D3 = 0x01;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xE0;
-  D2 = 0x00;
-  D3 = 0x03;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xF0;
-  D2 = 0x00;
-  D3 = 0x07;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xF8;
-  D2 = 0x00;
-  D3 = 0x0F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFC;
-  D2 = 0x00;
-  D3 = 0x1F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFE;
-  D2 = 0x00;
-  D3 = 0x3F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0x00;
-  D3 = 0x7F;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0x80;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xC1;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xE3;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xF7;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0xFF;
-  D2 = 0xFF;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  //looping pattern back
-
-
-  D1 = 0x7F;
-  D2 = 0xFF;
-  D3 = 0xFF;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x3F;
-  D2 = 0xFF;
-  D3 = 0xFE;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x1F;
-  D2 = 0xFF;
-  D3 = 0xFC;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x0F;
-  D2 = 0xFF;
-  D3 = 0xF8;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x07;
-  D2 = 0xFF;
-  D3 = 0xF0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x03;
-  D2 = 0xFF;
-  D3 = 0xE0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x01;
-  D2 = 0xFF;
-  D3 = 0xC0;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0xFF;
-  D3 = 0x80;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x7F;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x3E;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x1C;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-  D1 = 0x00;
-  D2 = 0x08;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
-
-
-  D1 = 0x00;
-  D2 = 0x00;
-  D3 = 0x00;
-  setShiftPattern(D1, D2, D3);
-  delay(dt);
+  static uint8_t offset = 0;
+  uint8_t  snap = state;
+  uint32_t mask = 0;
+  for (uint8_t i = offset; i < NUM_LEDS; i += 3) mask |= (1UL << i);
+  writePattern(mask);
+  offset = (offset + 1) % 3;
+  delayOrAbort(SWEEP_DT_MS, snap);
 }
